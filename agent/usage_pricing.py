@@ -683,6 +683,17 @@ def _unknown_cost(source: CostSource, *notes: str) -> CostResult:
     return CostResult(amount_usd=None, status="unknown", source=source, label="n/a", notes=notes)
 
 
+def openrouter_reported_cost(response: Any, provider: str | None) -> float | None:
+    """OpenRouter's final usage cost, in USD, when present on the response."""
+    if provider != "openrouter":
+        return None
+    usage = getattr(response, "usage", None)
+    value = usage.get("cost") if isinstance(usage, dict) else getattr(usage, "cost", None)
+    if type(value) in (int, float) and 0 <= value <= 1e12:
+        return float(value)
+    return None
+
+
 def estimate_usage_cost(
     model_name: str, usage: CanonicalUsage, *, provider: Optional[str] = None,
     base_url: Optional[str] = None, api_key: Optional[str] = None,

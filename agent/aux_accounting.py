@@ -64,10 +64,13 @@ def record_aux_usage(
         if raw_usage is None:
             return
 
-        from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
+        from agent.usage_pricing import (
+            estimate_usage_cost, normalize_usage, openrouter_reported_cost, with_served_service_tier,
+        )
 
         usage = with_served_service_tier(normalize_usage(raw_usage, provider=provider), response)
-        if not (
+        actual_cost = openrouter_reported_cost(response, provider)
+        if actual_cost is None and not (
             usage.input_tokens or usage.output_tokens
             or usage.cache_read_tokens or usage.cache_write_tokens
             or usage.reasoning_tokens
@@ -84,12 +87,15 @@ def record_aux_usage(
         # Inside a Relay-driven tool callback the thread runs Relay's loop; a worker store refuses
         # synchronous RPC there (#139029).
         from agent.runtime_session_store import call_off_event_loop
+        actual = {} if actual_cost is None else {
+            "actual_cost_usd": actual_cost, "cost_source": "openrouter_usage",
+        }
         call_off_event_loop(
             session_db.record_auxiliary_usage,
             session_id, task, model=model, billing_provider=provider, billing_base_url=base_url,
             input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
             cache_read_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens,
-            reasoning_tokens=usage.reasoning_tokens, estimated_cost_usd=estimated_cost,
+            reasoning_tokens=usage.reasoning_tokens, estimated_cost_usd=estimated_cost, **actual,
         )
     except Exception:
         logger.debug("Aux usage recording failed (non-fatal)", exc_info=True)

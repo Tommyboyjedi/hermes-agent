@@ -17,7 +17,9 @@ from typing import Any, Dict, List
 
 from agent.image_token_cost import calibrate_from_usage
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
-from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
+from agent.usage_pricing import (
+    estimate_usage_cost, normalize_usage, openrouter_reported_cost, with_served_service_tier,
+)
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -261,6 +263,8 @@ def record_response_usage(
             # _ensure_db_session() may fail, and UPDATE on a missing row affects 0 rows.
             if not agent._session_db_created:
                 agent._ensure_db_session()
+            reported = openrouter_reported_cost(response, agent.provider)
+            actual = {} if reported is None else {"actual_cost_usd": reported}
             agent._session_db.queue_token_counts(
                 agent.session_id,
                 source=_agent_session_source(agent),
@@ -271,7 +275,7 @@ def record_response_usage(
                 reasoning_tokens=canonical_usage.reasoning_tokens,
                 estimated_cost_usd=_cost_delta,
                 cost_status=cost_result.status,
-                cost_source=cost_result.source,
+                cost_source="openrouter_usage" if reported is not None else cost_result.source,
                 billing_provider=agent.provider,
                 billing_base_url=agent.base_url,
                 billing_mode="subscription_included"
@@ -279,6 +283,7 @@ def record_response_usage(
                 model=agent.model,
                 api_call_count=1,
                 task=getattr(agent, "_turn_route_task", "") or "",
+                **actual,
             )
         except Exception as e:  # silent loss here undercounts analytics
             logger.debug(
