@@ -7335,6 +7335,7 @@ def _resolve_call_client(
 
 
 class _PreparedAuxRequest(NamedTuple):
+    local_only: bool
     client: Any
     final_model: Optional[str]
     kwargs: dict[str, Any]
@@ -7360,6 +7361,15 @@ def _prepare_aux_request(
     """Shared head of call_llm/async_call_llm: resolve route + client, publish it, build request kwargs.
     Sync-only: compression fast lane, per-request ``extra_headers``, and ``base_info`` falling
     back to the resolved base_url when the client exposes none."""
+    from agent.rackai_auxiliary import local_route
+
+    local = local_route(_get_auxiliary_task_config(task)) if task else None
+    if local is not None:
+        provider, model, base_url, api_key, api_mode = (
+            local[key] for key in ("provider", "model", "base_url", "api_key", "api_mode")
+        )
+        main_runtime = {}
+        extra_headers = None
     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
         task, provider, model, base_url, api_key)
     if api_mode:
@@ -7411,8 +7421,10 @@ def _prepare_aux_request(
     client_base = str(getattr(client, "base_url", "") or "")
     if _is_anthropic_compat_endpoint(request_provider, client_base):
         kwargs["messages"] = _convert_openai_images_to_anthropic(kwargs["messages"])
+    if local is not None and client_base.rstrip("/") != local["base_url"]:
+        raise AuxiliaryClientUnavailable("RackAI local-only auxiliary resolved outside the Shared Bridge")
     return _PreparedAuxRequest(
-        client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
+        local is not None, client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
         effective_extra_body, base_info)
 
@@ -7998,10 +8010,16 @@ def _plan_aux_call(
     return req, retry_kwargs, candidate_kwargs
 
 
-def _should_retry_same_provider(task: Optional[str], exc: Exception, tag: str) -> bool:
-    """True when ``exc`` is a transient transport blip worth a same-provider retry; critical-path
-    tasks skip it on a full-budget timeout (``_should_skip_same_provider_retry``) and go straight
-    to fallback."""
+def _is_local_capacity_error(exc: Exception) -> bool:
+    from agent.rackai_auxiliary import is_bridge_contention
+
+    return is_bridge_contention(_exc_http_status(exc))
+
+
+def _should_retry_same_provider(task: Optional[str], exc: Exception, tag: str, *, local_only: bool = False) -> bool:
+    """Retry transient errors and, on the local route, rate limits and reservation conflicts."""
+    if local_only and _is_local_capacity_error(exc):
+        return True
     if not _is_transient_transport_error(exc):
         return False
     if _should_skip_same_provider_retry(task, exc):
@@ -8100,7 +8118,7 @@ def _call_llm_impl(
         try:
             return _primary(provider=request_provider, base_url=req.base_info)
         except Exception as transient_err:
-            if not _should_retry_same_provider(task, transient_err, ""):
+            if not _should_retry_same_provider(task, transient_err, "", local_only=req.local_only):
                 raise
             _max_transient_retries = _transient_retry_count()
             _last_transient = transient_err
@@ -8113,11 +8131,17 @@ def _call_llm_impl(
                 try:
                     return _primary()
                 except Exception as retry_transient:
-                    if not _is_transient_transport_error(retry_transient):
+                    if not (
+                        _is_transient_transport_error(retry_transient)
+                        or (req.local_only and _is_local_capacity_error(retry_transient))
+                    ):
                         raise
                     _last_transient = retry_transient
             raise _last_transient
     except Exception as first_err:
+        if req.local_only:
+            raise
+
         def _perform(step: _LadderStep) -> Any:
             kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
             if kind == "call":
@@ -8260,12 +8284,15 @@ async def _async_call_llm_impl(
             return await _primary(provider=request_provider, base_url=req.base_info)
         except Exception as transient_err:
             # The async Codex adapter wraps the sync stream via to_thread: same TimeoutError here.
-            if not _should_retry_same_provider(task, transient_err, " (async)"):
+            if not _should_retry_same_provider(task, transient_err, " (async)", local_only=req.local_only):
                 raise
             logger.info("Auxiliary %s (async): transient transport error; retrying "
                         "once on the same provider before fallback: %s", task or "call", transient_err)
             return await _primary()
     except Exception as first_err:
+        if req.local_only:
+            raise
+
         async def _perform(step: _LadderStep) -> Any:
             kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
             if kind == "call":
